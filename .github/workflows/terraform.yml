@@ -1,0 +1,100 @@
+name: Terraform CI/CD Sample Pipeline
+
+on:
+  pull_request:
+    paths:
+      - "terraform/**"
+      - ".github/workflows/terraform.yml"
+  push:
+    branches:
+      - main
+    paths:
+      - "terraform/**"
+      - ".github/workflows/terraform.yml"
+  workflow_dispatch:
+    inputs:
+      branch:
+        description: Branch or tag to deploy
+        required: true
+        type: string
+        default: develop
+      terraform_action:
+        description: Terraform action to run
+        required: true
+        type: choice
+        options:
+          - plan
+          - apply
+          - destroy
+        default: plan
+
+permissions:
+  contents: read
+  id-token: write
+
+env:
+  TF_IN_AUTOMATION: true
+  TF_INPUT: false
+  AWS_REGION: ${{ vars.AWS_REGION || 'ca-central-1' }}
+  TF_VAR_aws_region: ${{ vars.AWS_REGION || 'ca-central-1' }}
+  TF_VAR_project_name: ${{ vars.PROJECT_NAME || 'remarcable' }}
+  TF_VAR_container_image: ${{ vars.CONTAINER_IMAGE || 'public.ecr.aws/docker/library/nginx:1.27' }}
+
+jobs:
+  terraform:
+    name: ${{ github.event_name == 'workflow_dispatch' && inputs.terraform_action || (github.event_name == 'pull_request' && 'plan' || 'apply') }}
+    runs-on: ubuntu-latest
+    environment:
+      name: develop
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.branch || github.ref }}
+
+      - name: Set up Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_wrapper: false
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Terraform format check
+        working-directory: terraform
+        run: terraform fmt -check -recursive
+
+      - name: Terraform init
+        working-directory: terraform
+        run: terraform init -input=false
+
+      - name: Terraform validate
+        working-directory: terraform
+        run: terraform validate -no-color
+
+      - name: Create plan
+        if: github.event_name == 'pull_request' || github.event_name == 'push' || inputs.terraform_action == 'plan' || inputs.terraform_action == 'apply' || inputs.terraform_action == 'destroy'
+        working-directory: terraform
+        run: terraform plan -input=false -lock-timeout=5m -out=tfplan -no-color ${{ (github.event_name == 'workflow_dispatch' && inputs.terraform_action == 'destroy') && '-destroy' || '' }}
+
+      - name: Upload plan
+        if: github.event_name == 'pull_request' || inputs.terraform_action == 'plan'
+        uses: actions/upload-artifact@v4
+        with:
+          name: terraform-plan-${{ github.sha }}
+          path: terraform/tfplan
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Apply infrastructure
+        if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.terraform_action == 'apply')
+        working-directory: terraform
+        run: terraform apply -input=false -lock-timeout=5m tfplan
+
+      - name: Destroy infrastructure
+        if: github.event_name == 'workflow_dispatch' && inputs.terraform_action == 'destroy'
+        working-directory: terraform
+        run: terraform apply -input=false -lock-timeout=5m tfplan
